@@ -1,5 +1,8 @@
+import fs from "node:fs";
 import QRCode from "qrcode";
 import { NFSE_LOGO_BASE64 } from "./logo-data.js";
+
+const MUNICIPIOS = JSON.parse(fs.readFileSync(new URL("./municipios-ibge.json", import.meta.url), "utf8"));
 
 const UF_POR_IBGE = {
   11: "RO", 12: "AC", 13: "AM", 14: "RR", 15: "PA", 16: "AP", 17: "TO",
@@ -7,11 +10,6 @@ const UF_POR_IBGE = {
   31: "MG", 32: "ES", 33: "RJ", 35: "SP",
   41: "PR", 42: "SC", 43: "RS",
   50: "MS", 51: "MT", 52: "GO", 53: "DF",
-};
-
-const MUNICIPIO = {
-  2905701: "Camaçari",
-  4209102: "Joinville",
 };
 
 const AMB_GER = { 1: "Município", 2: "Sefin Nacional NFS-e" };
@@ -114,11 +112,73 @@ function codigoNacional(value) {
   return `${digits.slice(0, 2)}.${digits.slice(2, 4)}.${digits.slice(4)}`;
 }
 
+function nomeDaLista(codigo) {
+  const digits = soDigitos(codigo);
+  return digits.length === 7 ? MUNICIPIOS[digits] || "" : "";
+}
+
+function localSemCidade(valor) {
+  const texto = String(valor || "").trim();
+  if (!texto || /^[A-Z]{2}$/.test(texto)) return true;
+  return /^IBGE\s+\d+/i.test(texto);
+}
+
 function localIbge(codigoMunicipio, nomeXml, ufXml) {
   const codigo = soDigitos(codigoMunicipio);
   const uf = ufXml || UF_POR_IBGE[Number(codigo.slice(0, 2))] || "";
-  const nome = nomeXml || MUNICIPIO[Number(codigo)] || (codigo ? `IBGE ${codigo}` : "");
+  const vindoDoXml = String(nomeXml || "").trim();
+  const nome = (vindoDoXml && !/^IBGE\s+\d+/i.test(vindoDoXml) ? vindoDoXml : "") || nomeDaLista(codigo);
   return [nome, uf].filter(Boolean).join("/");
+}
+
+const nomesIbge = new Map();
+
+export async function nomeMunicipioIbge(codigo) {
+  const digits = soDigitos(codigo);
+  if (digits.length !== 7) return "";
+  const conhecido = nomeDaLista(digits);
+  if (conhecido) return conhecido;
+  if (nomesIbge.has(digits)) return nomesIbge.get(digits);
+  try {
+    const res = await fetch(`https://servicodados.ibge.gov.br/api/v1/localidades/municipios/${digits}`);
+    if (!res.ok) return "";
+    const data = await res.json();
+    const nome = String(data?.nome || "").trim();
+    if (!nome) return "";
+    nomesIbge.set(digits, nome);
+    return nome;
+  } catch {
+    return "";
+  }
+}
+
+async function completarLocais(nota) {
+  const pares = [
+    [nota.prestador, "local", nota.prestador?.ibge],
+    [nota.tomador, "local", nota.tomador?.ibge],
+    [nota.servico, "local", nota.servico?.ibge],
+    [nota.iss, "incidencia", nota.iss?.ibge],
+  ];
+  for (const [obj, campo, codigo] of pares) {
+    if (!obj || !localSemCidade(obj[campo])) continue;
+    const nome = await nomeMunicipioIbge(codigo);
+    if (nome) obj[campo] = localIbge(codigo, nome, "");
+  }
+}
+
+function exigirCidade(nota) {
+  const pares = [
+    ["prestador", nota.prestador?.local, nota.prestador?.ibge],
+    ["tomador", nota.tomador?.local, nota.tomador?.ibge],
+    ["serviço", nota.servico?.local, nota.servico?.ibge],
+    ["ISS", nota.iss?.incidencia, nota.iss?.ibge],
+  ];
+  for (const [onde, valor, codigo] of pares) {
+    if (soDigitos(codigo).length !== 7) continue;
+    if (localSemCidade(valor)) {
+      throw new Error(`Município / UF de ${onde} ficou sem o nome da cidade (${soDigitos(codigo)}).`);
+    }
+  }
 }
 
 function chaveFormatada(chave) {
@@ -202,12 +262,14 @@ export function parseNfseXml(xml) {
       descricaoCodigo: text(inf, "xTribNac"),
       nbsDescricao: text(inf, "xNBS"),
       local: localIbge(text(block(serv, "locPrest"), "cLocPrestacao"), text(inf, "xLocPrestacao"), ""),
+      ibge: text(block(serv, "locPrest"), "cLocPrestacao"),
       descricao: text(cServ, "xDescServ"),
       complementares: text(block(serv, "infoCompl"), "xInfComp"),
     },
     iss: {
       tributacao: codigo(TRIB_ISS, text(tribMun, "tribISSQN")),
       incidencia: localIbge(text(inf, "cLocIncid"), text(inf, "xLocIncid"), ""),
+      ibge: text(inf, "cLocIncid"),
       retencao: codigo(RET_ISS, text(tribMun, "tpRetISSQN")),
       aliquota: text(tribMun, "pAliq"),
       valor: text(tribMun, "vISSQN"),
@@ -230,6 +292,8 @@ function bloco(titulo, miolo, classe = "") {
 
 export async function htmlDanfse(xml) {
   const nota = parseNfseXml(xml);
+  await completarLocais(nota);
+  exigirCidade(nota);
   if (nota.chave.length !== 50) throw new Error("XML da NFS-e sem chave de acesso.");
   const qr = await QRCode.toDataURL(nota.consulta, { margin: 0, width: 180, errorCorrectionLevel: "M" });
   const logo = NFSE_LOGO_BASE64;

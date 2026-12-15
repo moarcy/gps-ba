@@ -4,7 +4,17 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { downloadExcel, editarPlanilha, uploadExcel } from "../excel-drive-client.js";
 import { asNumber, normalizePlaca, normalizeText } from "./excel-utils.js";
-import { buildDescricaoNota, buildNomeArquivo, linhaUnica, motivoSubstituicao, tipoNota } from "./nfse-nota.js";
+import { hojeIso } from "./hoje.js";
+import {
+  assessoriaDoTomador,
+  buildDescricaoNota,
+  buildNomeArquivo,
+  codigoIbgeNoMunicipio,
+  linhaUnica,
+  motivoSubstituicao,
+  nomeCurtoAssessoria,
+  tipoNota,
+} from "./nfse-nota.js";
 import { certificadoConfigurado } from "../nfse-worker/cert.js";
 
 const NOTAS_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../nfse-worker/notas");
@@ -94,9 +104,42 @@ export async function getNfseData() {
   return loadNfseSnapshot();
 }
 
+const UF_POR_IBGE = {
+  11: "RO", 12: "AC", 13: "AM", 14: "RR", 15: "PA", 16: "AP", 17: "TO",
+  21: "MA", 22: "PI", 23: "CE", 24: "RN", 25: "PB", 26: "PE", 27: "AL", 28: "SE", 29: "BA",
+  31: "MG", 32: "ES", 33: "RJ", 35: "SP",
+  41: "PR", 42: "SC", 43: "RS",
+  50: "MS", 51: "MT", 52: "GO", 53: "DF",
+};
+
+async function nomeDoCodigoIbge(codigo) {
+  const { nomeMunicipioIbge } = await import("../nfse-worker/danfse-html.js");
+  return nomeMunicipioIbge(codigo);
+}
+
+async function tomadorComMunicipio(body) {
+  const pedido = { ...(body || {}) };
+  const codigo = codigoIbgeNoMunicipio(pedido.municipio);
+  if (!codigo) return pedido;
+  const nome = await nomeDoCodigoIbge(codigo.codigo);
+  if (!nome) return pedido;
+  pedido.municipio = nome;
+  if (!normalizeText(pedido.uf)) {
+    pedido.uf = codigo.uf || UF_POR_IBGE[Number(codigo.codigo.slice(0, 2))] || "";
+  }
+  return pedido;
+}
+
 export async function upsertTomador(body) {
+  const pedido = await tomadorComMunicipio(body);
+  const documento = String(pedido.documento || "").replace(/\D/g, "");
+  const id = String(pedido.id || "").trim();
+  if (!id || id === documento) {
+    const curto = nomeCurtoAssessoria(pedido.razaoSocial || pedido.razao_social);
+    if (curto) pedido.id = curto;
+  }
   return withGestorWorkbook((_wb, sheets) => {
-    const tomador = upsertTomadorRow(sheets.tomadores, body || {});
+    const tomador = upsertTomadorRow(sheets.tomadores, pedido);
     return { tomador };
   });
 }
@@ -242,7 +285,7 @@ export async function emitNfse(body = {}) {
   }
 
   const aliquota = asNumber(body.aliquota) ?? asNumber(config.aliquota) ?? 0;
-  const dataFato = normalizeText(body.dataFato || body.data_fato) || new Date().toISOString().slice(0, 10);
+  const dataFato = normalizeText(body.dataFato || body.data_fato) || hojeIso();
   const substituirId = normalizeText(body.substituirId || body.substituir_id);
   let substituicao = null;
   if (substituirId) {
@@ -293,7 +336,7 @@ export async function emitNfse(body = {}) {
       nomeArquivo: buildNomeArquivo({
         placa,
         financiado,
-        assessoria: tomador.id || tomador.razaoSocial,
+        assessoria: assessoriaDoTomador(tomador),
       }),
       chaveSubstituida: substituicao?.chave || "",
     });
@@ -318,6 +361,7 @@ export async function emitNfse(body = {}) {
     tomador,
     servico,
     aliquota,
+    aliquotaIss: asNumber(config.aliquota_iss) ?? asNumber(config.aliquotaIss),
     dataFato,
     items,
     dryRun: Boolean(body.dryRun),
@@ -327,7 +371,7 @@ export async function emitNfse(body = {}) {
     arquivo: {
       placa,
       financiado,
-      assessoria: tomador.id || tomador.razaoSocial,
+      assessoria: assessoriaDoTomador(tomador),
     },
     pisoDps: pisoDasNotas(snapshot.emitidas),
   };
@@ -356,7 +400,7 @@ export async function emitNfse(body = {}) {
       numero: workerResult.numeroNf,
       placa,
       financiado,
-      assessoria: tomador.id || tomador.razaoSocial,
+      assessoria: assessoriaDoTomador(tomador),
     });
   const updated = await withGestorWorkbook((_wb, sheets) =>
     updateEmitidaRow(sheets.emitidas, id, {
@@ -516,13 +560,18 @@ export async function prepararPdf(id) {
   const emitida = snapshot.emitidas.find((item) => item.id === normalizeText(id));
   if (!emitida) return null;
   const filename = `${emitida.nomeArquivo || emitida.numeroNf || "nfse"}.pdf`;
+  const chave = String(emitida.chaveAcesso || "").replace(/\D/g, "");
+  if (chave.length === 50) {
+    const { buscarXmlNfse } = await import("../nfse-worker/sefin-xml.js");
+    const { htmlDanfse, salvarPdfDoXml } = await import("../nfse-worker/danfse.js");
+    const xml = await buscarXmlNfse(chave);
+    const html = await htmlDanfse(xml);
+    if (emitida.nomeArquivo) await salvarPdfDoXml(xml, emitida.nomeArquivo);
+    return { filename, html };
+  }
   const file = arquivoPdfNfse(emitida.nomeArquivo);
   if (file) return { filename, buffer: fs.readFileSync(file) };
-  const chave = String(emitida.chaveAcesso || "").replace(/\D/g, "");
-  if (chave.length !== 50) return null;
-  const { buscarXmlNfse } = await import("../nfse-worker/sefin-xml.js");
-  const { htmlDanfse } = await import("../nfse-worker/danfse-html.js");
-  return { filename, html: await htmlDanfse(await buscarXmlNfse(chave)) };
+  return null;
 }
 
 export async function baixarPdfEmitida(body = {}) {
@@ -533,9 +582,6 @@ export async function baixarPdfEmitida(body = {}) {
     const err = new Error("Nota não encontrada.");
     err.status = 404;
     throw err;
-  }
-  if (arquivoPdfNfse(emitida.nomeArquivo)) {
-    return { ok: true, id, nomeArquivo: emitida.nomeArquivo, pdf: true };
   }
   if (!emitida.chaveAcesso) {
     const err = new Error("Essa nota não tem a chave para buscar o PDF.");

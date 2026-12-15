@@ -1,6 +1,16 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { buildDescricaoNota, buildNomeArquivo, linhaUnica, motivoSubstituicao, tipoNota, tributacaoNacional } from "./nfse-nota.js";
+import {
+  assessoriaDoTomador,
+  buildDescricaoNota,
+  buildNomeArquivo,
+  codigoIbgeNoMunicipio,
+  linhaUnica,
+  motivoSubstituicao,
+  nomeCurtoAssessoria,
+  tipoNota,
+  tributacaoNacional,
+} from "./nfse-nota.js";
 
 test("uma nota usa a descrição colada, sem prefixo", () => {
   const texto = "ESTADIAS REFERENTE AO VEICULO - PLACA: PLB2379";
@@ -38,6 +48,26 @@ test("chaveiro usa o mesmo código da apreensão e a descrição em uma linha", 
     "SERVIÇO DE CHAVEIRO REFERENTE AO Apreensão realizada em 17/11/2026 | Financiado: RAFAEL",
   );
   assert.equal(linhaUnica("linha 1\r\n\r\nlinha 2"), "linha 1 | linha 2");
+});
+
+test("assessoria do arquivo é o nome curto, e município não fica com o código do IBGE", () => {
+  assert.equal(nomeCurtoAssessoria("Lucas Cavalcanti Advogados Associados"), "LUCAS CAVALCANTI");
+  assert.equal(assessoriaDoTomador({ id: "51409752000141", razaoSocial: "LUCAS CAVALCANTI ADVOGADOS ASSOCIADOS" }), "LUCAS CAVALCANTI");
+  assert.equal(assessoriaDoTomador({ id: "JCS", razaoSocial: "OUTRO NOME" }), "JCS");
+  assert.equal(
+    buildNomeArquivo({
+      numero: "48",
+      placa: "CAT00924JWK00270",
+      financiado: "CARREGADEIRA DE RODAS 924K",
+      assessoria: assessoriaDoTomador({
+        id: "51409752000141",
+        razaoSocial: "LUCAS CAVALCANTI ADVOGADOS ASSOCIADOS",
+      }),
+    }),
+    "48 - CAT00924JWK00270 - CARREGADEIRA DE RODAS 924K - LUCAS CAVALCANTI",
+  );
+  assert.deepEqual(codigoIbgeNoMunicipio("IBGE 2611606/PE"), { codigo: "2611606", uf: "PE" });
+  assert.equal(codigoIbgeNoMunicipio("Recife"), null);
 });
 
 test("nome do arquivo segue número, placa, financiado e assessoria", () => {

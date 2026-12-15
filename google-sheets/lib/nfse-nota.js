@@ -107,6 +107,28 @@ export function buildDescricaoNota({ tipo, texto, colada = false, km = "", diari
   return linhaUnica(desc);
 }
 
+export function nomeCurtoAssessoria(razaoSocial) {
+  return String(razaoSocial || "")
+    .toUpperCase()
+    .replace(/\b(ADVOGADOS|ASSOCIADOS|ADVOGADO|ASSOCIADO|LTDA|EIRELI|S\/A|S\.A\.|SA)\b/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function assessoriaDoTomador({ id, razaoSocial } = {}) {
+  const codigo = String(id || "").trim();
+  if (codigo && !/^\d{11,14}$/.test(codigo)) return codigo;
+  return nomeCurtoAssessoria(razaoSocial) || codigo;
+}
+
+export function codigoIbgeNoMunicipio(value) {
+  const match = String(value || "")
+    .trim()
+    .match(/^(?:IBGE\s*)?(\d{7})(?:\s*\/\s*([A-Za-z]{2}))?$/i);
+  if (!match) return null;
+  return { codigo: match[1], uf: (match[2] || "").toUpperCase() };
+}
+
 export function buildNomeArquivo({ numero, placa, financiado, assessoria } = {}) {
   const clean = (value) =>
     String(value || "")
